@@ -1,5 +1,7 @@
 # Havnet - Multi-Symbol Price Dashboard
 
+**Live Demo:** https://havnet.vercel.app
+
 A real-time cryptocurrency price dashboard tracking multiple trading pairs simultaneously, powered by the [Havklo SDK](https://github.com/hitakshiA/Havklo_sdk).
 
 ## What This Demonstrates
