@@ -1,8 +1,17 @@
-import { useState, useEffect, useRef } from 'react'
-import initWasm, { WasmOrderbook } from 'kraken-wasm'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import initWasm, { WasmOrderbook } from '../wasm/kraken_wasm.js'
 
-const SYMBOLS = ['BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOT/USD', 'LINK/USD']
+const SYMBOLS = ['BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'ADA/USD']
 const WS_URL = 'wss://ws.kraken.com/v2'
+
+// Precision settings for checksum calculation
+const SYMBOL_PRECISION = {
+  'BTC/USD': [1, 8],
+  'ETH/USD': [2, 8],
+  'SOL/USD': [2, 8],
+  'XRP/USD': [5, 8],
+  'ADA/USD': [6, 8],
+}
 
 // Color theme
 const colors = {
@@ -18,32 +27,102 @@ const colors = {
 
 export default function App() {
   const [connected, setConnected] = useState(false)
+  const [sdkReady, setSdkReady] = useState(false)
   const [prices, setPrices] = useState({})
   const [spreads, setSpreads] = useState({})
   const [priceHistory, setPriceHistory] = useState({})
+  const [updateCounts, setUpdateCounts] = useState({})
+
   const wsRef = useRef(null)
   const booksRef = useRef({})
+  const messageQueueRef = useRef([])
+  const processingRef = useRef(false)
+
+  // Process messages sequentially to avoid WASM borrow conflicts
+  const processNextMessage = useCallback(() => {
+    if (processingRef.current) return
+    if (messageQueueRef.current.length === 0) return
+
+    processingRef.current = true
+    const { symbol, data } = messageQueueRef.current.shift()
+
+    try {
+      const book = booksRef.current[symbol]
+      if (!book) {
+        processingRef.current = false
+        if (messageQueueRef.current.length > 0) setTimeout(processNextMessage, 0)
+        return
+      }
+
+      const result = book.apply_and_get(data, 10)
+
+      if (result && (result.msg_type === 'update' || result.msg_type === 'snapshot')) {
+        const mid = result.mid_price
+        const spread = result.spread
+
+        if (mid > 0) {
+          setPrices(prev => ({ ...prev, [symbol]: mid }))
+          setSpreads(prev => ({ ...prev, [symbol]: spread }))
+          setUpdateCounts(prev => ({ ...prev, [symbol]: (prev[symbol] || 0) + 1 }))
+
+          // Track price history for sparklines
+          setPriceHistory(prev => {
+            const history = prev[symbol] || []
+            const newHistory = [...history.slice(-29), mid]
+            return { ...prev, [symbol]: newHistory }
+          })
+        }
+      }
+    } catch (e) {
+      // Ignore errors silently for multi-symbol dashboard
+    } finally {
+      processingRef.current = false
+      if (messageQueueRef.current.length > 0) {
+        setTimeout(processNextMessage, 0)
+      }
+    }
+  }, [])
+
+  const queueMessage = useCallback((symbol, data) => {
+    messageQueueRef.current.push({ symbol, data })
+    // Limit queue per symbol
+    if (messageQueueRef.current.length > 200) {
+      messageQueueRef.current = messageQueueRef.current.slice(-100)
+    }
+    processNextMessage()
+  }, [processNextMessage])
 
   useEffect(() => {
     let mounted = true
 
     async function connect() {
       // Initialize WASM
+      console.log('[HAVNET] Initializing Havklo SDK...')
       await initWasm()
+      console.log('[HAVNET] SDK ready')
 
-      // Create orderbooks for each symbol
+      if (!mounted) return
+      setSdkReady(true)
+
+      // Create orderbooks for each symbol with correct precision
       SYMBOLS.forEach(symbol => {
-        booksRef.current[symbol] = new WasmOrderbook(symbol)
+        const book = WasmOrderbook.with_depth(symbol, 10)
+        const [pricePrecision, qtyPrecision] = SYMBOL_PRECISION[symbol] || [2, 8]
+        book.set_precision(pricePrecision, qtyPrecision)
+        booksRef.current[symbol] = book
+        console.log('[HAVNET] Created orderbook for', symbol, 'precision:', pricePrecision)
       })
 
       // Connect to Kraken WebSocket
+      console.log('[HAVNET] Connecting to', WS_URL)
       const ws = new WebSocket(WS_URL)
       wsRef.current = ws
 
       ws.onopen = () => {
         if (!mounted) return
+        console.log('[HAVNET] WebSocket connected')
         setConnected(true)
-        // Subscribe to all symbols
+        // Subscribe to all symbols at once
         ws.send(JSON.stringify({
           method: 'subscribe',
           params: {
@@ -58,38 +137,24 @@ export default function App() {
         if (!mounted) return
 
         try {
-          const data = JSON.parse(event.data)
+          const msg = JSON.parse(event.data)
 
           // Get symbol from the message
-          if (data.channel === 'book' && data.data?.[0]?.symbol) {
-            const symbol = data.data[0].symbol
-            const book = booksRef.current[symbol]
-
-            if (book) {
-              book.apply_message(event.data)
-
-              const mid = book.get_mid_price()
-              const spread = book.get_spread()
-
-              if (mid > 0) {
-                setPrices(prev => ({ ...prev, [symbol]: mid }))
-                setSpreads(prev => ({ ...prev, [symbol]: spread }))
-
-                // Track price history for sparklines
-                setPriceHistory(prev => {
-                  const history = prev[symbol] || []
-                  const newHistory = [...history.slice(-29), mid]
-                  return { ...prev, [symbol]: newHistory }
-                })
-              }
-            }
+          if (msg.channel === 'book' && msg.data?.[0]?.symbol) {
+            const symbol = msg.data[0].symbol
+            queueMessage(symbol, event.data)
           }
         } catch (e) {
           // Ignore parse errors
         }
       }
 
+      ws.onerror = (error) => {
+        console.error('[HAVNET] WebSocket error:', error)
+      }
+
       ws.onclose = () => {
+        console.log('[HAVNET] WebSocket closed')
         if (!mounted) return
         setConnected(false)
       }
@@ -100,8 +165,15 @@ export default function App() {
     return () => {
       mounted = false
       if (wsRef.current) wsRef.current.close()
+      // Clean up orderbooks
+      Object.values(booksRef.current).forEach(book => {
+        try { book.free() } catch (e) {}
+      })
+      booksRef.current = {}
     }
-  }, [])
+  }, [queueMessage])
+
+  const totalUpdates = Object.values(updateCounts).reduce((a, b) => a + b, 0)
 
   return (
     <div style={{
@@ -132,21 +204,36 @@ export default function App() {
           </span>
           <span style={{ color: colors.muted }}>|</span>
           <span style={{ color: colors.text }}>Multi-Symbol Dashboard</span>
-        </div>
-        <div style={{
-          color: connected ? colors.bid : colors.ask,
-          display: 'flex',
-          alignItems: 'center',
-          gap: '6px'
-        }}>
           <span style={{
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            background: connected ? colors.bid : colors.ask,
-            animation: connected ? 'pulse 2s infinite' : 'none'
-          }} />
-          {connected ? 'LIVE' : 'OFFLINE'}
+            fontSize: '10px',
+            padding: '2px 6px',
+            background: sdkReady ? colors.accent : colors.muted,
+            color: colors.bg,
+            borderRadius: '4px',
+            fontWeight: 'bold'
+          }}>
+            SDK
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+          <span style={{ color: colors.muted, fontSize: '12px' }}>
+            {totalUpdates} updates
+          </span>
+          <div style={{
+            color: connected ? colors.bid : colors.ask,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px'
+          }}>
+            <span style={{
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              background: connected ? colors.bid : colors.ask,
+              animation: connected ? 'pulse 2s infinite' : 'none'
+            }} />
+            {connected ? 'LIVE' : 'OFFLINE'}
+          </div>
         </div>
       </header>
 
@@ -164,6 +251,7 @@ export default function App() {
             price={prices[symbol]}
             spread={spreads[symbol]}
             history={priceHistory[symbol] || []}
+            updates={updateCounts[symbol] || 0}
           />
         ))}
       </div>
@@ -188,7 +276,7 @@ export default function App() {
   )
 }
 
-function PriceCard({ symbol, price, spread, history }) {
+function PriceCard({ symbol, price, spread, history, updates }) {
   const [prevPrice, setPrevPrice] = useState(null)
   const [flash, setFlash] = useState(null)
 
@@ -199,7 +287,7 @@ function PriceCard({ symbol, price, spread, history }) {
       return () => clearTimeout(timer)
     }
     setPrevPrice(price)
-  }, [price])
+  }, [price, prevPrice])
 
   // Calculate change from first price in history
   const change = history.length > 1
@@ -230,7 +318,7 @@ function PriceCard({ symbol, price, spread, history }) {
           color: price ? colors.bid : colors.muted,
           fontSize: '11px'
         }}>
-          {price ? '● SYNCED' : '○ WAITING'}
+          {price ? `● ${updates} updates` : '○ WAITING'}
         </span>
       </div>
 
@@ -240,7 +328,7 @@ function PriceCard({ symbol, price, spread, history }) {
         fontWeight: 'bold',
         color: flash === 'up' ? colors.bid : flash === 'down' ? colors.ask : colors.text
       }}>
-        {price ? `$${formatPrice(price, symbol)}` : '-'}
+        {price ? `$${formatPrice(price)}` : '-'}
       </div>
 
       {/* Change */}
@@ -280,7 +368,7 @@ function PriceCard({ symbol, price, spread, history }) {
       }}>
         <span style={{ color: colors.muted, fontSize: '12px' }}>Spread</span>
         <span style={{ color: colors.text, fontSize: '12px' }}>
-          ${spread ? spread.toFixed(4) : '-'}
+          ${spread ? formatSpread(spread) : '-'}
         </span>
       </div>
     </div>
@@ -318,13 +406,14 @@ function Sparkline({ data }) {
   )
 }
 
-function formatPrice(price, symbol) {
-  // Format based on price magnitude
-  if (price >= 1000) {
-    return price.toFixed(2)
-  } else if (price >= 1) {
-    return price.toFixed(4)
-  } else {
-    return price.toFixed(6)
-  }
+function formatPrice(price) {
+  if (price >= 1000) return price.toFixed(2)
+  if (price >= 1) return price.toFixed(4)
+  return price.toFixed(6)
+}
+
+function formatSpread(spread) {
+  if (spread >= 1) return spread.toFixed(2)
+  if (spread >= 0.01) return spread.toFixed(4)
+  return spread.toFixed(6)
 }
