@@ -9,14 +9,15 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "kraken-wasm": "file:./wasm",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "kraken-wasm": "file:./wasm"
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "playwright": "^1.57.0",
     "vite": "^6.0.0",
-    "vite-plugin-wasm": "^3.4.1",
-    "vite-plugin-top-level-await": "^1.4.4"
+    "vite-plugin-top-level-await": "^1.4.4",
+    "vite-plugin-wasm": "^3.4.1"
   }
 }
